@@ -126,3 +126,35 @@ it('only returns button permissions assigned to the current role', async () => {
 	expect(keys).not.toContain('all-email:query');
 	expect(await permService.userPermKeys(c, 99)).toEqual([]);
 });
+
+it('upgrades a legacy mailbox without rewriting mail or enabling permanent deletion', async () => {
+	sqlite.exec(`
+		ALTER TABLE setting RENAME COLUMN auto_refresh TO auto_refresh_time;
+		UPDATE setting SET auto_refresh_time=15, title='existing';
+		ALTER TABLE setting DROP COLUMN sync_delete;
+		ALTER TABLE setting DROP COLUMN no_recipient;
+		ALTER TABLE setting DROP COLUMN notice_title;
+		ALTER TABLE setting DROP COLUMN auto_clean_exclude;
+		ALTER TABLE email DROP COLUMN unread;
+		DROP INDEX idx_email_list_account;
+		CREATE TRIGGER protect_mail BEFORE UPDATE ON email BEGIN SELECT RAISE(ABORT,'rewrote mail'); END;
+	`);
+	const snapshot = () => sqlite.prepare('SELECT email_id, subject, text, is_del FROM email ORDER BY email_id').all();
+	const original = snapshot();
+	await dbInit.init(c);
+	await dbInit.init(c);
+	expect(snapshot()).toEqual(original);
+	expect(sqlite.prepare('SELECT * FROM setting').get()).toMatchObject({
+		auto_refresh: 2, auto_refresh_time: 15, title: 'existing', sync_delete: 1,
+		no_recipient: 0, auto_clean_exclude: '', notice_title: 'Cloud Mail'
+	});
+	expect(sqlite.prepare('SELECT DISTINCT unread FROM email').all()).toEqual([{ unread: 1 }]);
+	queries.length = 0;
+	const latest = await emailService.latest(c, { accountId: 1, allReceive: 0, emailId: 1 }, 1);
+	expect(latest.map(row => row.emailId)).toEqual([3, 2]);
+	const { sql, args } = queries[0];
+	const plan = sqlite.prepare('EXPLAIN QUERY PLAN ' + sql).all(...args);
+	expect(plan.some(row => row.detail.includes('idx_email_list_account'))).toBe(true);
+	expect(await emailService.latest(c, { accountId: 2, allReceive: 0, emailId: 0 }, 1)).toEqual([]);
+	expect(await emailService.latest(c, { accountId: 1, allReceive: 1, emailId: 3 }, 1)).toEqual([]);
+});

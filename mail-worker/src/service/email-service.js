@@ -29,6 +29,10 @@ import verifyUtils from '../utils/verify-utils';
 import { notifyMailWsFromContext } from '../websocket/notify';
 import proxyService from './proxy-service';
 
+// Drizzle 在 FROM 使用 SQL 索引提示时需要显式列映射。
+const latestColumns = Object.fromEntries(Object.entries(emailListColumns)
+	.map(([key, column]) => [key, sql`${column}`.mapWith(column)]));
+
 const emailService = {
 
 	async list(c, params, userId) {
@@ -1198,7 +1202,10 @@ const emailService = {
 			allReceive = accountRow.allReceive;
 		}
 
-		const list = await orm(c).select({ ...emailListColumns }).from(email)
+		// 旧库中索引创建顺序不同，SQLite 有时会改扫该用户的所有邮箱。
+		// 单邮箱补拉固定用包含 account_id 和游标的复合索引。
+		const source = allReceive ? email : sql`${email} INDEXED BY idx_email_list_account`;
+		const list = await orm(c).select(latestColumns).from(source)
 			.innerJoin(
 				account,
 				eq(account.accountId, email.accountId)
