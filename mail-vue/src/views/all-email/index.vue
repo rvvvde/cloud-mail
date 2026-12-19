@@ -14,6 +14,7 @@
                  :item-height="65"
                  @jump="jumpContent"
                  @refresh-success="onRefreshSuccess"
+                 @list-ready="allEmailWs.flushPending"
                  @right-search="rightSearch"
                  :highlight-text="allEmailStore.searchParams.text"
                  :type="'all-email'"
@@ -54,7 +55,7 @@
 <script setup>
 import {starAdd, starCancel} from "@/request/star.js";
 import emailScroll from "@/components/email-scroll/index.vue"
-import {defineOptions, reactive, ref, watch, onMounted, onBeforeUnmount} from "vue";
+import {defineOptions, reactive, ref, watch, onMounted, onActivated, onDeactivated, onBeforeUnmount} from "vue";
 import {useAllEmailStore} from "@/store/all-email.js";
 import {useEmailStore} from "@/store/email.js";
 import {
@@ -67,7 +68,6 @@ import {Icon} from "@iconify/vue";
 import router from "@/router/index.js";
 import {useI18n} from 'vue-i18n';
 import {toUtc} from "@/utils/day.js";
-import {sleep} from "@/utils/time-utils.js";
 import {useSettingStore} from "@/store/setting.js";
 import {allEmailWs, isAutoRefreshEnabled} from "@/websocket/client.js";
 
@@ -83,24 +83,19 @@ const clearTime = ref('')
 const sysEmailScroll = ref({})
 const showBathDelete = ref(false)
 const clearLoading = ref(false)
-let pullTimer = null
 
 onMounted(() => {
   // 全部邮件实时：连共享 hub，含无人收件；重连后补拉
   allEmailWs.start({
     isEnabled: () => isAutoRefreshEnabled(settingStore.settings.autoRefresh),
-    onMessage: () => schedulePullLatest(),
-    onReconnect: () => schedulePullLatest(),
+    isReady: () => !!sysEmailScroll.value && !sysEmailScroll.value.firstLoad && !sysEmailScroll.value.loading,
+    pull: pullLatest,
   });
 })
 
-onBeforeUnmount(() => {
-  if (pullTimer) {
-    window.clearTimeout(pullTimer)
-    pullTimer = null
-  }
-  allEmailWs.stop()
-})
+onActivated(() => allEmailWs.setActive(true))
+onDeactivated(() => allEmailWs.setActive(false))
+onBeforeUnmount(() => allEmailWs.stop())
 
 watch(() => settingStore.settings.autoRefresh, () => {
   allEmailWs.sync()
@@ -224,26 +219,12 @@ function getEmailList(emailId, size) {
   }))
 }
 
-// 短时间多条推送合并成一次补拉。
-function schedulePullLatest() {
-  if (pullTimer) {
-    window.clearTimeout(pullTimer)
-  }
-  pullTimer = window.setTimeout(() => {
-    pullTimer = null
-    void pullLatest()
-  }, 150)
-}
-
 // 按当前列表最新 id 拉取之后的新邮件并插入。
 async function pullLatest() {
-  const latestId = sysEmailScroll.value.latestEmail?.emailId
+  const cursor = sysEmailScroll.value.latestEmail
+  const latestId = cursor?.emailId
 
   if (!latestId && latestId !== 0) {
-    return
-  }
-
-  if (sysEmailScroll.value.firstLoad) {
     return
   }
 
@@ -261,15 +242,20 @@ async function pullLatest() {
       return
     }
 
-    if (params.timeSort !== curTimeSort || allEmailStore.searchParams.status !== curStatus) {
+    if (cursor !== sysEmailScroll.value?.latestEmail || params.timeSort !== curTimeSort ||
+        allEmailStore.searchParams.status !== curStatus) {
+      return
+    }
+
+    // latest 达到上限时可能存在未返回的旧邮件，恢复首页以便继续翻页。
+    if (list.length >= 50) {
+      await sysEmailScroll.value.refreshList()
       return
     }
 
     emailStore.applyFullList(list)
-
-    for (let email of list) {
+    for (const email of list) {
       sysEmailScroll.value.addItem(email)
-      await sleep(50)
     }
   } catch (e) {
     if (e.code === 401 || e.code === 403) {
