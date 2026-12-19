@@ -234,31 +234,43 @@ const attService = {
 
 	async removeAttByField(c, fieldName, fieldValues) {
 
-		const sqlList = [];
+		if (!['email_id', 'user_id', 'account_id'].includes(fieldName)) {
+			throw new TypeError('Invalid attachment field');
+		}
+		const ids = [...new Set(fieldValues.map(value =>
+			typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value
+		))];
+		if (!ids.length) return;
+		if (ids.some(id => !Number.isSafeInteger(id) || id <= 0)) {
+			throw new TypeError('Invalid attachment ID');
+		}
 
-		fieldValues.forEach(value => {
+		const db = c.env.db;
+		const statements = [];
+		// D1 每条语句最多 100 个参数。复用编号，保证引用检查和删除使用同一组 ID。
+		const batchSize = 100;
+		for (let i = 0; i < ids.length; i += batchSize) {
+			const batch = ids.slice(i, i + batchSize);
+			const params = batch.map((_, n) => `?${n + 1}`).join(',');
+			// 只检查本批次涉及的 key。跨批次共享的文件在最后一条引用删除时才会被选中。
+			statements.push(
+				db.prepare(`
+					SELECT candidate.key FROM (
+						SELECT DISTINCT key FROM attachments WHERE ${fieldName} IN (${params})
+					) AS candidate
+					WHERE NOT EXISTS (
+						SELECT 1 FROM attachments AS other
+						WHERE other.key = candidate.key
+						  AND (other.${fieldName} IS NULL OR other.${fieldName} NOT IN (${params}))
+					)
+				`).bind(...batch),
+				db.prepare(`DELETE FROM attachments WHERE ${fieldName} IN (${params})`).bind(...batch)
+			);
+		}
 
-			sqlList.push(
-
-				c.env.db.prepare(
-					`SELECT a.key, a.att_id
-						FROM attachments a
-							   JOIN (SELECT key
-									 FROM attachments
-									 GROUP BY key
-									 HAVING COUNT (*) = 1) t
-									ON a.key = t.key
-						WHERE a.${fieldName} = ?;`
-					).bind(value)
-			)
-
-			sqlList.push(c.env.db.prepare(`DELETE FROM attachments WHERE ${fieldName} = ?`).bind(value))
-
-		});
-
-		const attListResult = await c.env.db.batch(sqlList);
-
-		const delKeyList = attListResult.flatMap(r => r.results ? r.results.map(row => row.key) : []);
+		// 同一个 D1 事务中依次检查、删除，提交成功后再清理存储。
+		const results = await db.batch(statements);
+		const delKeyList = results.flatMap(r => (r.results || []).map(row => row.key));
 
 		if (delKeyList.length > 0) {
 			try {

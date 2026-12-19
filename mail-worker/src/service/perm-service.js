@@ -25,9 +25,9 @@ const permService = {
 
 	async userPermKeys(c, userId) {
 		const userPerms = await orm(c).select({permKey: perm.permKey}).from(user)
-			.leftJoin(role, eq(role.roleId,user.type))
-			.rightJoin(rolePerm, eq(rolePerm.roleId,role.roleId))
-			.leftJoin(perm, eq(rolePerm.permId,perm.permId))
+			.innerJoin(role, eq(role.roleId,user.type))
+			.innerJoin(rolePerm, eq(rolePerm.roleId,role.roleId))
+			.innerJoin(perm, eq(rolePerm.permId,perm.permId))
 			.where(and(eq(user.userId,userId),eq(perm.type,permConst.type.BUTTON)))
 			.all();
 		return userPerms.map(perm => perm.permKey);
