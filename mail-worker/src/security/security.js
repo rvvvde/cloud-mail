@@ -137,7 +137,7 @@ app.use('*', async (c, next) => {
 		return path.startsWith(item);
 	});
 
-	if (permIndex > -1) {
+	if (permIndex > -1 && authInfo.user.email !== c.env.admin) {
 
 		const permKeys = await permService.userPermKeys(c, authInfo.user.userId);
 
@@ -147,7 +147,7 @@ app.use('*', async (c, next) => {
 			return path.startsWith(item);
 		});
 
-		if (userPermIndex === -1 && authInfo.user.email !== c.env.admin) {
+		if (userPermIndex === -1) {
 			throw new BizError(t('unauthorized'), 403);
 		}
 

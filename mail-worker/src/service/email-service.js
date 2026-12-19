@@ -63,7 +63,7 @@ const emailService = {
 			throw new BizError(t('emptyAccountId'));
 		}
 
-		if (isNaN(size)) {
+		if (!Number.isSafeInteger(size) || size < 1) {
 			size = 10;
 		}
 
@@ -89,17 +89,6 @@ const emailService = {
 			allReceive,
 			emailId,
 			timeSort,
-			text,
-			searchType,
-			startDate,
-			endDate,
-		});
-		const countFilters = this.emailListFilters({
-			userId,
-			accountId,
-			type,
-			allReceive,
-			withCursor: false,
 			text,
 			searchType,
 			startDate,
@@ -132,15 +121,14 @@ const emailService = {
 			query.orderBy(desc(email.emailId));
 		}
 
-		const listQuery = query.limit(size).all();
-
-		const totalQuery = orm(c).select({ total: count() }).from(email)
-			.innerJoin(
-				account,
-				eq(account.accountId, email.accountId)
-			)
-			.where(and(...countFilters))
-			.get();
+		// 滚动列表只多取一条判断下一页。旧客户端仍能按原条件获取精确总数。
+		const skipTotal = params.skipTotal === '1';
+		const listQuery = query.limit(skipTotal ? size + 1 : size).all();
+		const totalQuery = skipTotal ? null : orm(c).select({ total: count() }).from(email)
+			.innerJoin(account, eq(account.accountId, email.accountId))
+			.where(and(...this.emailListFilters({
+				userId, accountId, type, allReceive, withCursor: false, text, searchType, startDate, endDate
+			}))).get();
 
 		const latestEmailQuery = orm(c).select({
 			emailId: email.emailId,
@@ -157,6 +145,8 @@ const emailService = {
 
 		let [list, totalRow, latestEmail] = await Promise.all([listQuery, totalQuery, latestEmailQuery]);
 
+		const hasMore = list.length > size;
+		if (hasMore) list.pop();
 		list = list.map(item => ({
 			...item,
 			isStar: item.starId != null ? 1 : 0
@@ -164,9 +154,8 @@ const emailService = {
 
 		if (full) {
 			await this.emailAddAtt(c, list);
-		} else {
-			this.applyListText(list);
 		}
+		this.applyListText(list, full);
 
 		if (!latestEmail) {
 			latestEmail = {
@@ -176,7 +165,7 @@ const emailService = {
 			}
 		}
 
-		return { list, total: totalRow.total, latestEmail };
+		return { list, total: totalRow?.total ?? null, latestEmail, ...(skipTotal && { hasMore }) };
 	},
 
 	toListText(item) {
@@ -184,11 +173,13 @@ const emailService = {
 		return raw.replace(/\s+/g, ' ').trim().slice(0, EMAIL_LIST_TEXT_LEN);
 	},
 
-	applyListText(list) {
+	applyListText(list, full = false) {
 		for (const item of list) {
 			item.listText = this.toListText(item);
-			delete item.text;
-			delete item.content;
+			if (!full) {
+				delete item.text;
+				delete item.content;
+			}
 		}
 		return list;
 	},
@@ -1282,7 +1273,7 @@ const emailService = {
 			type = 'receive';
 		}
 
-		if (isNaN(size)) {
+		if (!Number.isSafeInteger(size) || size < 1) {
 			size = 10;
 		}
 
@@ -1297,25 +1288,26 @@ const emailService = {
 		full = full === 1;
 
 		const filters = this.allEmailListFilters({ emailId, name, subject, accountEmail, userEmail, type, timeSort, text, searchType, startDate, endDate });
-		const countFilters = this.allEmailListFilters({ emailId, name, subject, accountEmail, userEmail, type, timeSort, text, searchType, startDate, endDate, withCursor: false });
-		const searchUser = Boolean(text?.trim() && searchType === 'user');
 		const columns = full ? emailListColumns : emailBriefColumns;
 
 		const listWhere = and(...filters);
-		const countWhere = and(...countFilters);
 		const query = orm(c).select({ ...columns, userEmail: user.email })
 			.from(email)
 			.leftJoin(user, eq(email.userId, user.userId));
 		if (listWhere) query.where(listWhere);
 
-		// count 不搜用户时无需 join user
-		const queryCount = userEmail || searchUser
-			? orm(c).select({ total: count() })
-				.from(email)
-				.leftJoin(user, eq(email.userId, user.userId))
-			: orm(c).select({ total: count() })
-				.from(email);
-		if (countWhere) queryCount.where(countWhere);
+		const skipTotal = params.skipTotal === '1';
+		let totalQuery = null;
+		if (!skipTotal) {
+			const countFilters = this.allEmailListFilters({
+				name, subject, accountEmail, userEmail, type, text, searchType, startDate, endDate, withCursor: false
+			});
+			const queryCount = orm(c).select({ total: count() }).from(email);
+			if (userEmail || (text?.trim() && searchType === 'user')) {
+				queryCount.leftJoin(user, eq(email.userId, user.userId));
+			}
+			totalQuery = queryCount.where(and(...countFilters)).get();
+		}
 
 		if (timeSort) {
 			query.orderBy(asc(email.emailId));
@@ -1323,8 +1315,7 @@ const emailService = {
 			query.orderBy(desc(email.emailId));
 		}
 
-		const listQuery = query.limit(size).all();
-		const totalQuery = queryCount.get();
+		const listQuery = query.limit(skipTotal ? size + 1 : size).all();
 		const latestEmailQuery = orm(c).select({
 			emailId: email.emailId,
 			accountId: email.accountId,
@@ -1335,11 +1326,12 @@ const emailService = {
 
 		let [list, totalRow, latestEmail] = await Promise.all([listQuery, totalQuery, latestEmailQuery]);
 
+		const hasMore = list.length > size;
+		if (hasMore) list.pop();
 		if (full) {
 			await this.emailAddAtt(c, list);
-		} else {
-			this.applyListText(list);
 		}
+		this.applyListText(list, full);
 
 		if (!latestEmail) {
 			latestEmail = {
@@ -1349,7 +1341,7 @@ const emailService = {
 			}
 		}
 
-		return { list: list, total: totalRow.total, latestEmail };
+		return { list, total: totalRow?.total ?? null, latestEmail, ...(skipTotal && { hasMore }) };
 	},
 
 	async allEmailLatest(c, params) {

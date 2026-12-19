@@ -35,27 +35,21 @@ const publicService = {
 				isDel: email.isDel,
 		}).from(email)
 
-		if (!size) {
-			size = 20
-		}
-
-		if (!num) {
-			num = 1
-		}
-
 		size = Number(size);
 		num = Number(num);
-
+		if (!Number.isSafeInteger(size) || size < 1) size = 20;
+		if (!Number.isSafeInteger(num) || num < 1) num = 1;
 		num = (num - 1) * size;
 
 		let conditions = []
 
-		if (toEmail) {
-			conditions.push(sql`${email.toEmail} COLLATE NOCASE LIKE ${toEmail}`)
-		}
-
-		if (sendEmail) {
-			conditions.push(sql`${email.sendEmail} COLLATE NOCASE LIKE ${sendEmail}`)
+		// 完整地址用等值查询，可沿 NOCASE 索引直接按 email_id 取最新几条。
+		// 包含 SQL 通配符的调用方仍使用原有 LIKE 语义。
+		for (const [column, pattern] of [[email.toEmail, toEmail], [email.sendEmail, sendEmail]]) {
+			if (!pattern) continue;
+			conditions.push(/[%_]/.test(pattern)
+				? sql`${column} COLLATE NOCASE LIKE ${pattern}`
+				: sql`${column} COLLATE NOCASE = ${pattern}`);
 		}
 
 		if (sendName) {
@@ -71,7 +65,10 @@ const publicService = {
 		}
 
 		if (type || type === 0) {
-			conditions.push(eq(email.type, type))
+			// 地址有可索引的前缀时，避免 SQLite 为 ORDER BY 选择低选择性的
+			// (type, email_id) 索引，导致查询一个冷门邮箱也扫过所有收件。
+			const byAddress = [toEmail, sendEmail].some(value => value && !/^[%_]/.test(value));
+			conditions.push(byAddress ? sql`CAST(${email.type} AS INTEGER) = ${type}` : eq(email.type, type));
 		}
 
 		if (isDel || isDel === 0) {

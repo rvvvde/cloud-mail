@@ -36,13 +36,9 @@ export const useEmailStore = defineStore('email', {
             }
         },
         fetchList(request) {
-            return request(0).then(data => {
-                request(1).then(fullData => {
-                    const list = Array.isArray(fullData) ? fullData : fullData?.list
-                    this.applyFullList(list)
-                }).catch(e => {
-                    console.error(e)
-                })
+            // 完整列表已包含 listText，一次查询即可同时提供预览、正文和附件。
+            return request(1).then(data => {
+                this.applyFullList(data.list)
                 return data
             })
         },

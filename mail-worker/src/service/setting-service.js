@@ -33,7 +33,12 @@ const settingService = {
 		const setting = await c.env.kv.get(KvConst.SETTING, { type: 'json' });
 
 		if (setting?.version !== constant.SETTING_VERSION) {
-			await dbInit.init(c);
+			// 从上一个版本升级时不要重跑全部建表、旧迁移及管理员初始化。
+			if (setting?.version === 300 && constant.SETTING_VERSION === 301) {
+				await dbInit.readIndexes(c);
+			} else {
+				await dbInit.init(c);
+			}
 			return this.refresh(c);
 		}
 
@@ -80,10 +85,11 @@ const settingService = {
 
 	async get(c) {
 
-		const [settingRow, recordList] = await Promise.all([
-			await this.query(c),
-			verifyRecordService.selectListByIP(c)
-		]);
+		const settingRow = await this.query(c);
+		const needsCounts = settingRow.registerVerify === settingConst.registerVerify.COUNT ||
+			settingRow.addEmailVerify === settingConst.addEmailVerify.COUNT ||
+			settingRow.loginVerify === settingConst.loginVerify.COUNT;
+		const recordList = needsCounts ? await verifyRecordService.selectListByIP(c) : [];
 
 		settingRow.secretKey = settingRow.secretKey ? `${settingRow.secretKey.slice(0, 6)}******` : null;
 

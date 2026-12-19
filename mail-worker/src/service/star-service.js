@@ -6,7 +6,6 @@ import { and, desc, eq, lt, sql, inArray } from 'drizzle-orm';
 import email from '../entity/email';
 import { emailListColumns, emailBriefColumns } from '../lib/email-list-columns';
 import { isDel } from '../const/entity-const';
-import attService from "./att-service";
 import { t } from '../i18n/i18n'
 const starService = {
 
@@ -64,18 +63,9 @@ const starService = {
 			.all();
 
 		if (full) {
-			const emailIds = list.map(item => item.emailId);
-			const attsList = await attService.selectByEmailIds(c, emailIds);
-			list.forEach(emailRow => {
-				emailRow.attList = attsList.filter(attsRow => attsRow.emailId === emailRow.emailId);
-			});
-		} else {
-			list.forEach(emailRow => {
-				emailRow.listText = emailService.toListText(emailRow);
-				delete emailRow.text;
-				delete emailRow.content;
-			});
+			await emailService.emailAddAtt(c, list);
 		}
+		emailService.applyListText(list, full);
 
 		return { list };
 	},

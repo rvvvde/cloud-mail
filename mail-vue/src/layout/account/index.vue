@@ -306,9 +306,13 @@ function setAllReceive(account) {
     account.allReceive = account.allReceive === AccountAllReceiveEnum.DISABLED ? AccountAllReceiveEnum.ENABLED : AccountAllReceiveEnum.DISABLED;
     if (allReceiveAccount) allReceiveAccount.allReceive = AccountAllReceiveEnum.ENABLED;
   }).then(() => {
+    // 切换账号时由 currentAccountId 的监听器刷新，避免再请求一遍相同的列表。
+    const sameAccount = accountStore.currentAccountId === account.accountId
     changeAccount(account);
-    emailStore.emailScroll?.refreshList();
-    emailStore.sendScroll?.refreshList();
+    if (sameAccount) {
+      emailStore.emailScroll?.refreshList();
+      emailStore.sendScroll?.refreshList();
+    }
   })
 }
 

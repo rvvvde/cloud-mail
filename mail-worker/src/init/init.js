@@ -16,7 +16,21 @@ const dbInit = {
 		await this.v3_4DB(c);
 		await this.v3_5DB(c);
 		await this.v3_6DB(c);
+		await this.readIndexes(c);
 		await userService.initAdmin(c);
+	},
+
+	async readIndexes(c) {
+		// 只为查找和清理路径补索引。两个邮件索引只覆盖已删除或有回执 ID 的行。
+		const db = c.env.db;
+		await db.batch([
+			db.prepare('CREATE INDEX IF NOT EXISTS idx_verify_ip_type ON verify_record(ip, type)'),
+			db.prepare('CREATE INDEX IF NOT EXISTS idx_attachments_key ON attachments(key)'),
+			db.prepare('CREATE INDEX IF NOT EXISTS idx_attachments_user ON attachments(user_id)'),
+			db.prepare('CREATE INDEX IF NOT EXISTS idx_attachments_account ON attachments(account_id)'),
+			db.prepare('CREATE INDEX IF NOT EXISTS idx_email_resend_id ON email(resend_email_id) WHERE resend_email_id IS NOT NULL'),
+			db.prepare('CREATE INDEX IF NOT EXISTS idx_email_deleted_id ON email(email_id) WHERE is_del = 1')
+		]);
 	},
 
 	async v3_6DB(c) {
