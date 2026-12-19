@@ -2,7 +2,7 @@
 // 连接期间靠推送刷新列表；断开后指数退避重连（1s、2s、4s… 最长 30s），重连成功后补拉，不再按间隔轮询。
 const HEARTBEAT_MS = 25_000;
 const RECONNECT_MAX_MS = 30_000;
-const PULL_DEBOUNCE_MS = 150;
+const PULL_DELAY_MS = 350;
 // 与 Worker 约定：鉴权 / Origin / 全部邮件权限失败时用此关闭码，不再重连。
 const CLOSE_UNAUTHORIZED = 4401;
 
@@ -21,15 +21,20 @@ export function createWsClient(scope) {
 	let pullTimer = null;
 	let connected = false;
 	let hasConnected = false;
+	let active = true;
+	let pending = false;
+	let pulling = false;
 	let listenersBound = false;
 	let sessionToken = '';
 	let authRejected = false;
 	let reconnectAttempt = 0;
 
-	// 登录后开始连接；opts.isEnabled / onMessage / onReconnect。
+	// 登录后开始连接；opts.isEnabled / acceptMessage / pull。
 	function start(opts) {
 		options = opts;
-		hasConnected = false;
+		active = true;
+		hasConnected = !isVisible();
+		pending = false;
 		authRejected = false;
 		reconnectAttempt = 0;
 		sessionToken = getToken();
@@ -43,7 +48,6 @@ export function createWsClient(scope) {
 	// 离开页面或登出时关闭连接。
 	function stop() {
 		options = null;
-		clearPullTimer();
 		disconnect();
 	}
 
@@ -70,7 +74,7 @@ export function createWsClient(scope) {
 		if (!token) {
 			return '';
 		}
-		const base = import.meta.env.VITE_BASE_URL || '/api';
+		const base = import.meta.env?.VITE_BASE_URL || '/api';
 		const httpUrl = new URL(base, window.location.origin);
 		const protocol = httpUrl.protocol === 'https:' ? 'wss:' : 'ws:';
 		const wsUrl = new URL(`${protocol}//${httpUrl.host}/realtime`);
@@ -88,7 +92,7 @@ export function createWsClient(scope) {
 
 	// 其它标签页登录/登出后，本页跟着重连或断开。
 	function onStorageChange() {
-		if (sessionToken === getToken()) {
+		if (!options || sessionToken === getToken()) {
 			return;
 		}
 		sessionToken = getToken();
@@ -98,22 +102,30 @@ export function createWsClient(scope) {
 		sync();
 	}
 
-	// 标签页回到前台且未连接时尝试重连；补拉只在 onopen 里做。
+	// KeepAlive 缓存的页面保留已建立的连接。后台只记下有更新，回到前台再补拉一次。
+	function isVisible() {
+		return active && document.visibilityState !== 'hidden';
+	}
+
+	function setActive(value) {
+		active = value;
+		onVisibilityChange();
+	}
+
 	function onVisibilityChange() {
-		if (document.visibilityState !== 'visible') {
+		if (!isVisible()) {
+			clearReconnectTimer();
+			clearPullTimer();
 			return;
 		}
-		if (!shouldConnect()) {
-			return;
+		if (shouldConnect() && !connected) {
+			connect();
 		}
-		if (connected) {
-			return;
-		}
-		connect();
+		flushPending();
 	}
 
 	function connect() {
-		if (!shouldConnect() || (socket && socket.readyState !== WebSocket.CLOSED)) {
+		if (!isVisible() || !shouldConnect() || (socket && socket.readyState !== WebSocket.CLOSED)) {
 			return;
 		}
 
@@ -161,7 +173,9 @@ export function createWsClient(scope) {
 			if (payload?.type !== 'new_message') {
 				return;
 			}
-			options?.onMessage?.(payload);
+			if (!options?.acceptMessage || options.acceptMessage(payload)) {
+				schedulePull();
+			}
 		};
 
 		socket.onerror = () => {
@@ -176,15 +190,18 @@ export function createWsClient(scope) {
 				authRejected = true;
 				return;
 			}
+			hasConnected = true; // 首次握手失败也可能错过新邮件
 			scheduleReconnect();
 		};
 	}
 
 	function disconnect() {
+		pending = false;
+		clearPullTimer();
 		clearHeartbeat();
 		clearReconnectTimer();
 		if (socket) {
-			socket.onclose = null;
+			socket.onopen = socket.onerror = socket.onmessage = socket.onclose = null;
 			socket.close(1000, 'client closed');
 			socket = null;
 		}
@@ -193,7 +210,7 @@ export function createWsClient(scope) {
 
 	// 断开后指数退避：1s、2s、4s… 封顶 30s。
 	function scheduleReconnect() {
-		if (!shouldConnect() || reconnectTimer) {
+		if (!isVisible() || !shouldConnect() || reconnectTimer) {
 			return;
 		}
 		const delay = Math.min(1_000 * 2 ** reconnectAttempt, RECONNECT_MAX_MS);
@@ -214,16 +231,30 @@ export function createWsClient(scope) {
 		connected = value;
 	}
 
-	// 重连后防抖补拉，避免漏掉断开窗口里的新信。
+	// 短时间内的推送与重连共用一个计时器。请求未完成时最多排队一次。
 	function schedulePull() {
-		if (!options?.onReconnect) {
-			return;
-		}
-		clearPullTimer();
-		pullTimer = window.setTimeout(() => {
+		pending = true;
+		flushPending();
+	}
+
+	function canPull() {
+		return pending && !pulling && isVisible() && shouldConnect() && options.isReady();
+	}
+
+	function flushPending() {
+		if (pullTimer || !canPull()) return;
+		pullTimer = window.setTimeout(async () => {
 			pullTimer = null;
-			options?.onReconnect?.();
-		}, PULL_DEBOUNCE_MS);
+			if (!canPull()) return;
+			pending = false;
+			pulling = true;
+			try {
+				await options.pull();
+			} finally {
+				pulling = false;
+				flushPending();
+			}
+		}, PULL_DELAY_MS);
 	}
 
 	function clearHeartbeat() {
@@ -260,7 +291,7 @@ export function createWsClient(scope) {
 		connect();
 	}
 
-	return { start, stop, sync, retryNow };
+	return { start, stop, sync, retryNow, setActive, flushPending };
 }
 
 export const inboxWs = createWsClient('inbox');
