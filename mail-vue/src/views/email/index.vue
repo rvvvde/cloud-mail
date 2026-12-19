@@ -12,6 +12,7 @@
                actionLeft="4px"
                @jump="jumpContent"
                @refresh-success="onRefreshSuccess"
+               @list-ready="inboxWs.flushPending"
   >
   </emailScroll>
 </template>
@@ -23,8 +24,7 @@ import {useSettingStore} from "@/store/setting.js";
 import emailScroll from "@/components/email-scroll/index.vue"
 import {emailList, emailDelete, emailLatest, emailRead} from "@/request/email.js";
 import {starAdd, starCancel} from "@/request/star.js";
-import {defineOptions, onBeforeUnmount, onMounted, ref, watch} from "vue";
-import {sleep} from "@/utils/time-utils.js";
+import {defineOptions, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, watch} from "vue";
 import router from "@/router/index.js";
 import {
   inboxWs,
@@ -39,26 +39,21 @@ const emailStore = useEmailStore();
 const accountStore = useAccountStore();
 const settingStore = useSettingStore();
 const scroll = ref({})
-const existIds = new Set();
-let pullTimer = null
 
 onMounted(() => {
   emailStore.emailScroll = scroll;
   // 收件箱实时：推送或重连后再拉 emailLatest，不按间隔轮询
   inboxWs.start({
     isEnabled: () => isAutoRefreshEnabled(settingStore.settings.autoRefresh),
-    onMessage: onWsMessage,
-    onReconnect: () => schedulePullLatest(),
+    acceptMessage,
+    isReady: () => !!scroll.value && !scroll.value.firstLoad && !scroll.value.loading,
+    pull: pullLatest,
   });
 })
 
-onBeforeUnmount(() => {
-  if (pullTimer) {
-    window.clearTimeout(pullTimer)
-    pullTimer = null
-  }
-  inboxWs.stop()
-})
+onActivated(() => inboxWs.setActive(true))
+onDeactivated(() => inboxWs.setActive(false))
+onBeforeUnmount(() => inboxWs.stop())
 
 watch(() => accountStore.currentAccountId, () => {
   scroll.value.refreshList();
@@ -90,23 +85,9 @@ function jumpContent(email) {
 }
 
 // 推送到达：非「全部收取」时忽略其它账号的信。
-function onWsMessage(event) {
-  const allReceive = accountStore.currentAccount.allReceive
-  if (!allReceive && event?.accountId != null && Number(event.accountId) !== Number(accountStore.currentAccountId)) {
-    return
-  }
-  schedulePullLatest()
-}
-
-// 短时间多条推送合并成一次补拉。
-function schedulePullLatest() {
-  if (pullTimer) {
-    window.clearTimeout(pullTimer)
-  }
-  pullTimer = window.setTimeout(() => {
-    pullTimer = null
-    void pullLatest()
-  }, 150)
+function acceptMessage(event) {
+  return accountStore.currentAccount.allReceive || event.accountId == null ||
+    Number(event.accountId) === Number(accountStore.currentAccountId)
 }
 
 // 按当前列表最新 id 拉取之后的新邮件并插入。
@@ -116,11 +97,8 @@ async function pullLatest() {
     return
   }
 
-  if (scroll.value.firstLoad) {
-    return
-  }
-
-  const latestId = scroll.value.latestEmail?.emailId
+  const cursor = scroll.value.latestEmail
+  const latestId = cursor?.emailId
   const accountId = accountStore.currentAccountId
   const allReceive = scroll.value.latestEmail?.allReceive
 
@@ -131,28 +109,21 @@ async function pullLatest() {
   try {
     const list = await emailLatest(latestId, accountId, allReceive);
 
-    if (accountId !== accountStore.currentAccountId || allReceive !== accountStore.currentAccount.allReceive) {
+    if (cursor !== scroll.value?.latestEmail || accountId !== accountStore.currentAccountId ||
+        allReceive !== accountStore.currentAccount.allReceive) {
       return
     }
 
-    if (list.length > 0) {
-      emailStore.applyFullList(list)
-
-      for (let email of list) {
-
-        email.reqAccountId = accountId;
-        email.allReceive = allReceive;
-
-        if (!existIds.has(email.emailId)) {
-
-          existIds.add(email.emailId)
-          scroll.value.addItem(email)
-
-          await sleep(50)
-        }
-
-      }
-
+    // latest 最多返回最新 50 封。达到上限时重建首页，避免遗漏中间的邮件。
+    if (list.length >= 50) {
+      await scroll.value.refreshList()
+      return
+    }
+    emailStore.applyFullList(list)
+    for (const email of list) {
+      email.reqAccountId = accountId
+      email.allReceive = allReceive
+      scroll.value.addItem(email)
     }
   } catch (e) {
     if (e.code === 401 || e.code === 403) {
