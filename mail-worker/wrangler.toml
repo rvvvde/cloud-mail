@@ -3,6 +3,12 @@ main = "src/index.js"
 compatibility_date = "2025-06-04"
 keep_vars = true
 
+# Preserve dashboard-managed storage across Workers Builds. This metadata
+# replaces Wrangler's keep list, so retain variables and secrets as well.
+# No resource IDs or credentials belong in this public repository.
+[unsafe.metadata]
+keep_bindings = ["plain_text", "json", "secret_text", "secret_key", "d1", "kv_namespace", "r2_bucket"]
+
 [observability]
 enabled = true
 
