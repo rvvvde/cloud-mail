@@ -237,7 +237,7 @@
 <script setup>
 import {Icon} from "@iconify/vue";
 import skeletonBlock from "@/components/email-scroll/skeleton/index.vue"
-import {computed, onActivated, reactive, ref, watch, nextTick, onMounted, onUnmounted } from "vue";
+import {computed, onActivated, onDeactivated, reactive, ref, watch, nextTick, onMounted, onUnmounted } from "vue";
 import {useEmailStore} from "@/store/email.js";
 import {useUiStore} from "@/store/ui.js";
 import {useSettingStore} from "@/store/setting.js";
@@ -302,7 +302,7 @@ const props = defineProps({
   }
 })
 
-const emit = defineEmits(['jump', 'refresh-before', 'refresh-success', 'delete-draft', 'right-search'])
+const emit = defineEmits(['jump', 'refresh-before', 'refresh-success', 'list-ready', 'delete-draft', 'right-search'])
 
 const {t} = useI18n()
 const settingStore = useSettingStore()
@@ -313,7 +313,11 @@ const followLoading = ref(false);
 const noLoading = ref(false);
 const emailList = reactive([])
 const expandList = reactive([])
-const total = ref(0);
+// 邮件总数仅根据已加载的列表显示，末页之前标注为下限。
+const total = computed(() => {
+  if (props.type === 'draft' || props.type === 'star' || !emailList.length) return 0
+  return noLoading.value ? emailList.length : emailList.length + '+'
+})
 const checkAll = ref(false);
 const isIndeterminate = ref(false);
 const scroll = ref(null)
@@ -324,6 +328,8 @@ const scrollbarRef = ref(null)
 // iPad can report a Mac platform when requesting desktop websites.
 const isMacOS = /Mac/.test(navigator.platform) && navigator.maxTouchPoints <= 1
 let reqLock = false
+let active = true
+let needsRefresh = false
 let isMobile = ref(innerWidth < 1367)
 let skeletonRows = 0
 const timePaddingRight = ref('');
@@ -360,12 +366,19 @@ defineExpose({
   handleList,
   emailList,
   firstLoad,
+  loading,
   latestEmail,
   noLoading,
   total
 })
 
+onDeactivated(() => {
+  active = false
+})
+
 onActivated(() => {
+  active = true
+  if (needsRefresh) refreshList()
   requestAnimationFrame(() => {
     const index = scrollTop / itemHeight.value
     scrollbarRef.value?.scrollTo(index);
@@ -708,7 +721,8 @@ function deleteEmail(emailIds) {
     })
   })
   if (emailList.length < queryParam.size && !noLoading.value) {
-    getEmailList()
+    if (active) getEmailList()
+    else if (!emailList.length) needsRefresh = true
   }
 }
 
@@ -732,7 +746,6 @@ function addItem(email) {
       latestEmail.value = email
     }
 
-    total.value++
     return true;
   }
 
@@ -753,7 +766,6 @@ function addItem(email) {
     latestEmail.value = email
   }
 
-  total.value++
   return true;
 }
 
@@ -823,7 +835,11 @@ function jumpDetails(email) {
 
 function getEmailList(refresh = false) {
 
-  if (reqLock) return Promise.resolve(false);
+  if (!active || reqLock) {
+    if (refresh) needsRefresh = true
+    return Promise.resolve(false)
+  }
+  needsRefresh = false
 
   let emailId = emailList.length > 0 ? emailList.at(-1).emailId : 0;
 
@@ -868,20 +884,22 @@ function getEmailList(refresh = false) {
       emailList.length = 0
     }
 
-    latestEmail.value = data.latestEmail
+    // 翻页响应不能覆盖当前收信游标，否则可能跳过加载期间到达的推送。
+    if (!emailId) latestEmail.value = data.latestEmail
 
     handleList(list);
     emailList.push(...list);
     if (refresh) scrollbarRef.value?.setScrollTop(0);
 
-    noLoading.value = data.list.length < queryParam.size;
-    followLoading.value = data.list.length >= queryParam.size;
-
-    total.value = data.total;
+    const hasMore = data.hasMore ?? (data.list.length >= queryParam.size)
+    noLoading.value = !hasMore
+    followLoading.value = hasMore
     return true;
   }).finally(() => {
     loading.value = false
     reqLock = false
+    if (needsRefresh && active) return refreshList()
+    emit('list-ready')
   })
 }
 
@@ -922,6 +940,7 @@ watch(() => props.highlightText, () => {
 })
 
 function refresh() {
+  if (reqLock) return
   emit('refresh-before')
   if (props.skeleton) {
     scrollbarRef.value.setScrollTop(0)
@@ -936,7 +955,7 @@ function refresh() {
 function refreshList() {
   checkAll.value = false;
   isIndeterminate.value = false;
-  getEmailList(true);
+  return getEmailList(true);
 }
 
 function loadData() {
